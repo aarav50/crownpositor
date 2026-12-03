@@ -28,6 +28,14 @@ struct State {
     /// `None` until observed: a frame nobody observed treats every pixel as
     /// changed, which is always safe.
     changed: Option<Vec<Rectangle<i32, Physical>>>,
+    /// A second tracker over only what lies behind the rearmost glass.
+    beneath_tracker: Option<OutputDamageTracker>,
+    /// The rearmost glass of the frame: nothing but content is behind it.
+    base: Option<Id>,
+    /// What changed behind the base glass. Windows that move in front of it
+    /// do not count, so the overview's frosted wallpaper need not blur again
+    /// on each frame of a swipe.
+    beneath: Option<Vec<Rectangle<i32, Physical>>>,
 }
 
 /// A shared handle; cloning is cheap and every clone sees the same frame.
@@ -39,6 +47,8 @@ impl ContentDamage {
         let mut state = self.0.borrow_mut();
         state.glass.clear();
         state.changed = None;
+        state.base = None;
+        state.beneath = None;
     }
 
     pub(super) fn add_glass(&self, id: &Id) {
@@ -47,11 +57,7 @@ impl ContentDamage {
 
     /// Runs the content tracker over this frame's elements, once they are
     /// built and before they are drawn. A frame with no glass skips it.
-    pub fn observe<E: Element>(
-        &self,
-        tracker: impl FnOnce() -> OutputDamageTracker,
-        elements: &[E],
-    ) {
+    pub fn observe<E: Element>(&self, tracker: impl Fn() -> OutputDamageTracker, elements: &[E]) {
         let mut state = self.0.borrow_mut();
         if state.glass.is_empty() {
             return;
@@ -60,27 +66,54 @@ impl ContentDamage {
             tracker: slot,
             glass,
             changed,
+            beneath_tracker,
+            base,
+            beneath,
         } = &mut *state;
         let content: Vec<&E> = elements
             .iter()
             .filter(|element| !glass.contains(element.id()))
             .collect();
-        let tracker = slot.get_or_insert_with(tracker);
-        *changed = tracker
-            .damage_output(1, &content)
-            .ok()
-            .map(|(damage, _)| damage.cloned().unwrap_or_default());
+        *changed = damage(slot.get_or_insert_with(&tracker), &content);
+
+        // Elements run front to back, so everything after the last glass is
+        // behind all of it.
+        let Some(rearmost) = elements
+            .iter()
+            .rposition(|element| glass.contains(element.id()))
+        else {
+            return;
+        };
+        let behind: Vec<&E> = elements[rearmost + 1..].iter().collect();
+        *beneath = damage(beneath_tracker.get_or_insert_with(&tracker), &behind);
+        *base = Some(elements[rearmost].id().clone());
+    }
+
+    /// Whether `id` is the rearmost glass of this frame.
+    pub(super) fn is_base(&self, id: &Id) -> bool {
+        self.0.borrow().base.as_ref() == Some(id)
+    }
+
+    /// What changed behind the base glass this frame, output-local. `None`
+    /// when that was not observed.
+    pub(super) fn changed_beneath(&self) -> Option<Vec<Rectangle<i32, Physical>>> {
+        self.0.borrow().beneath.clone()
     }
 
     /// Where a change within `reach` of `geometry` lands on it, relative to
     /// `geometry`. `None` when the frame was never observed.
     pub(super) fn changed_near(
         &self,
+        id: &Id,
         geometry: Rectangle<i32, Physical>,
         reach: i32,
     ) -> Option<Vec<Rectangle<i32, Physical>>> {
         let state = self.0.borrow();
-        let changed = state.changed.as_ref()?;
+        let changed = if state.base.as_ref() == Some(id) {
+            state.beneath.as_ref()?
+        } else {
+            state.changed.as_ref()?
+        };
         Some(
             changed
                 .iter()
@@ -89,4 +122,14 @@ impl ContentDamage {
                 .collect(),
         )
     }
+}
+
+fn damage<E: Element>(
+    tracker: &mut OutputDamageTracker,
+    elements: &[&E],
+) -> Option<Vec<Rectangle<i32, Physical>>> {
+    tracker
+        .damage_output(1, elements)
+        .ok()
+        .map(|(damage, _)| damage.cloned().unwrap_or_default())
 }

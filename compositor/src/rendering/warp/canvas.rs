@@ -6,10 +6,10 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, Offscreen, Texture,
+            Bind, Frame, Offscreen, Renderer, Texture,
             damage::OutputDamageTracker,
             element::{Id, Kind, RenderElement},
-            gles::{GlesRenderer, GlesTexture, ffi},
+            gles::{GlesRenderer, GlesTexture},
             utils::CommitCounter,
         },
     },
@@ -32,6 +32,9 @@ use crate::{
 /// bends are then filtered against it instead of cut off hard.
 const PAD: i32 = 2;
 const TRANSPARENT: [f32; 4] = [0.0; 4];
+/// Copies of the canvas, each half the size of the one before, that a blur reads instead of
+/// mipmaps: the GPU draws them, where some drivers build mipmaps on the CPU.
+pub const BLUR_LEVELS: usize = 6;
 
 /// One output's canvases, kept only while a warp draws from them, and the
 /// launcher icons its morphs carry.
@@ -48,12 +51,22 @@ struct Canvas {
     commit: CommitCounter,
     painted: bool,
     used: bool,
+    /// What the texture shows: each element drawn into it and the commit it was at.
+    drawn_from: Option<ContentKey>,
+    /// The half-size copies, smallest last; made again with the texture.
+    levels: Vec<GlesTexture>,
 }
+
+/// The elements a canvas was painted from, each at its commit. The same key twice means the
+/// window looks the same, and the texture and its mipmaps can be kept.
+type ContentKey = Vec<(Id, CommitCounter)>;
 
 /// A canvas ready to draw from this frame.
 #[derive(Debug, Clone)]
 pub struct Painted {
     pub texture: GlesTexture,
+    /// The texture halved again and again: [`BLUR_LEVELS`] copies, smallest last.
+    pub levels: Vec<GlesTexture>,
     pub id: Id,
     pub commit: CommitCounter,
     /// Where the canvas covers the window at rest, padding included:
@@ -85,7 +98,15 @@ impl WarpCanvases {
 
         let canvas = self.sized(gles, request.tile.id(), buffer)?;
         if matches!(request.content, Content::Live) || !canvas.painted {
-            render_window(gles, &mut canvas.texture, request, size, animated.loc)?;
+            render_window(
+                gles,
+                &mut canvas.texture,
+                &mut canvas.drawn_from,
+                &mut canvas.levels,
+                request,
+                size,
+                animated.loc,
+            )?;
             canvas.painted = true;
         }
 
@@ -111,7 +132,15 @@ impl WarpCanvases {
             return None;
         }
         let canvas = self.sized(gles, tile.id(), (size.w, size.h).into())?;
-        render_content(gles, &mut canvas.texture, tile, size, scale)?;
+        render_content(
+            gles,
+            &mut canvas.texture,
+            &mut canvas.drawn_from,
+            &mut canvas.levels,
+            tile,
+            size,
+            scale,
+        )?;
         Some(canvas.drawn(rect.to_f64()))
     }
 
@@ -140,6 +169,8 @@ impl WarpCanvases {
                     commit: CommitCounter::default(),
                     painted: false,
                     used: false,
+                    drawn_from: None,
+                    levels: Vec::new(),
                 },
             );
         }
@@ -153,6 +184,7 @@ impl Canvas {
         self.commit.increment();
         Painted {
             texture: self.texture.clone(),
+            levels: self.levels.clone(),
             id: self.id.clone(),
             commit: self.commit,
             rect,
@@ -165,6 +197,8 @@ impl Canvas {
 fn render_window(
     gles: &mut GlesRenderer,
     texture: &mut GlesTexture,
+    drawn_from: &mut Option<ContentKey>,
+    levels: &mut Vec<GlesTexture>,
     request: &mut WarpRequest<'_, '_>,
     size: Size<i32, Physical>,
     at: Point<f64, Logical>,
@@ -191,7 +225,7 @@ fn render_window(
         request.style,
     );
 
-    fill(gles, texture, &elements, size, scale)
+    fill(gles, texture, drawn_from, levels, &elements, size, scale)
 }
 
 /// Draws the client's surfaces with its window geometry's corner at the
@@ -199,6 +233,8 @@ fn render_window(
 fn render_content(
     gles: &mut GlesRenderer,
     texture: &mut GlesTexture,
+    drawn_from: &mut Option<ContentKey>,
+    levels: &mut Vec<GlesTexture>,
     tile: &Tile,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
@@ -211,29 +247,82 @@ fn render_content(
             .to_physical_precise_round(scale);
     let elements =
         transformed_surface_elements(gles, tile.surface(), origin, scale, 1.0, Kind::Unspecified);
-    fill(gles, texture, &elements, size, scale)
+    fill(gles, texture, drawn_from, levels, &elements, size, scale)
 }
 
-/// Replaces `texture` with `elements`, then builds the mipmaps a shrinking
-/// or blurring draw samples.
+/// Replaces `texture` with `elements`, then draws its half-size copies. When
+/// the elements are the ones the texture was painted from, at the same
+/// commits, nothing is drawn: a window that shrinks into the dock or blurs
+/// while it resizes mostly does not change from one frame to the next. The
+/// copies stand in for mipmaps, which some GPU drivers build on the CPU,
+/// every frame, and make animations stutter.
 fn fill<E: RenderElement<GlesRenderer>>(
     gles: &mut GlesRenderer,
     texture: &mut GlesTexture,
+    drawn_from: &mut Option<ContentKey>,
+    levels: &mut Vec<GlesTexture>,
     elements: &[E],
     size: Size<i32, Physical>,
     scale: Scale<f64>,
 ) -> Option<()> {
+    let key: ContentKey = elements
+        .iter()
+        .map(|element| (element.id().clone(), element.current_commit()))
+        .collect();
+    if drawn_from.as_ref() == Some(&key) {
+        return Some(());
+    }
     let mut target = gles.bind(texture).ok()?;
     OutputDamageTracker::new(size, scale, Transform::Normal)
         .render_output(gles, &mut target, 0, elements, TRANSPARENT)
         .ok()?;
     drop(target);
+    halve(gles, texture, levels)?;
+    *drawn_from = Some(key);
+    Some(())
+}
 
-    let texture_id = texture.tex_id();
-    gles.with_context(|gl| unsafe {
-        gl.BindTexture(ffi::TEXTURE_2D, texture_id);
-        gl.GenerateMipmap(ffi::TEXTURE_2D);
-        gl.BindTexture(ffi::TEXTURE_2D, 0);
-    })
-    .ok()
+/// Draws `texture` into `levels`, each copy half the size of the one before. A linear-filtered
+/// draw at half size averages each two by two texels, as a mipmap level does.
+fn halve(
+    gles: &mut GlesRenderer,
+    texture: &GlesTexture,
+    levels: &mut Vec<GlesTexture>,
+) -> Option<()> {
+    let mut source = texture.clone();
+    for level in 0..BLUR_LEVELS {
+        let size = source.size();
+        let half = Size::<i32, BufferCoords>::from(((size.w / 2).max(1), (size.h / 2).max(1)));
+        if levels.get(level).is_none_or(|copy| copy.size() != half) {
+            let copy = gles.create_buffer(Fourcc::Abgr8888, half).ok()?;
+            levels.truncate(level);
+            levels.push(copy);
+        }
+        let area = Rectangle::from_size(Size::<i32, Physical>::from((half.w, half.h)));
+        let mut target = gles.bind(&mut levels[level]).ok()?;
+        let mut frame = gles
+            .render(&mut target, area.size, Transform::Normal)
+            .ok()?;
+        frame.clear(TRANSPARENT.into(), &[area]).ok()?;
+        frame
+            .render_texture_from_to(
+                &source,
+                Rectangle::from_size(size).to_f64(),
+                area,
+                &[area],
+                &[],
+                Transform::Normal,
+                1.0,
+                None,
+                &[],
+            )
+            .ok()?;
+        // The next copy and the warp draw on this same context, which keeps the order of its
+        // commands, so there is no fence to wait for.
+        let _in_order = frame.finish().ok()?;
+        drop(target);
+        source = levels[level].clone();
+    }
+    levels.truncate(BLUR_LEVELS);
+    Some(())
 }

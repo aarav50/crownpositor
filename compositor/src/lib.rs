@@ -7,6 +7,7 @@ mod input;
 mod layout;
 mod logging;
 mod menu;
+mod realtime;
 mod rendering;
 mod shaders;
 mod shell;
@@ -51,6 +52,9 @@ pub fn run() -> anyhow::Result<Exit> {
     // immediately has something to anchor to.
     state.start_session_apps();
     state.start_control_service();
+
+    // Last, so the helper threads started above keep normal priority.
+    realtime::raise_main_thread();
 
     event_loop
         .run(None, &mut state, |state| {

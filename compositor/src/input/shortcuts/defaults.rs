@@ -137,12 +137,12 @@ pub fn bindings() -> impl Iterator<Item = (Keybind, Action)> {
         (
             SUPER,
             KeyCode::Tab,
-            Action::Workspace(WorkspaceRef::Relative(1)),
+            Action::Workspace(WorkspaceRef::Cycle(1)),
         ),
         (
             SUPER_SHIFT,
             KeyCode::Tab,
-            Action::Workspace(WorkspaceRef::Relative(-1)),
+            Action::Workspace(WorkspaceRef::Cycle(-1)),
         ),
         (SUPER, KeyCode::V, Action::ToggleFloating),
         (SUPER, KeyCode::F, Action::ToggleFullscreen),

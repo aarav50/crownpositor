@@ -16,6 +16,9 @@ use crate::{
     shell::monitor::Monitor,
 };
 
+/// The overview progress from which the backdrop alone is behind the grid.
+const FULLY_OPEN: f64 = 0.999;
+
 impl<R, D> Painter<'_, '_, R, D>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -49,6 +52,13 @@ where
     pub(super) fn grid(&mut self, monitor: &Monitor) {
         let space = monitor.spacecontrol();
         let progress = space.overview().progress();
+        // Open all the way, every window stands on the frosted backdrop only.
+        // On the way in or out the desktop behind them is still sharp.
+        let backing = if progress >= FULLY_OPEN {
+            Backing::Frosted
+        } else {
+            Backing::Glass
+        };
         let carried = space.carrying().map(|(slot, _)| slot);
         let stride = monitor.page_stride();
 
@@ -79,7 +89,7 @@ where
                     rect: Rectangle::new(rect.loc + offset, rect.size),
                     clip: None,
                     alpha: tile.render_alpha(),
-                    backing: Backing::Glass,
+                    backing,
                     radius: None,
                 });
             }

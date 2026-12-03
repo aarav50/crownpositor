@@ -20,6 +20,7 @@ use windowcontrol::Direction as Cycle;
 use crate::backend::Preference;
 use crate::input::keyboard::xkb::xkb_config;
 use crate::utils::privilege::trusted_executables;
+use crate::utils::reap::reap_in_background;
 use crate::{
     controls::Control,
     input::shortcuts::{Action, Bindings, WorkspaceRef},
@@ -197,7 +198,7 @@ impl State {
         let Some(keyboard) = self.wayland.seat.get_keyboard() else {
             return;
         };
-        let xkb = xkb_config(self.config.current.input.swap_caps_and_esc);
+        let xkb = xkb_config(&self.config.current.input);
 
         if let Err(error) = keyboard.set_xkb_config(self, xkb) {
             tracing::warn!(%error, "the keymap did not change");
@@ -312,6 +313,8 @@ impl State {
             .set_primary_output(new.compositor.primary_output.clone());
         self.shell
             .set_workspace_scope(new.compositor.workspace_scope);
+        self.shell
+            .set_fullscreen_desktops(new.compositor.fullscreen_desktop);
 
         if self.input.cursor.set_theme(&new.appearance.cursor_theme) {
             self.queue_pointer_redraw();
@@ -377,6 +380,10 @@ impl State {
                 self.shell.set_default_mode(mode);
             }
             Update::FocusFollowsMouse(follows) => config.compositor.focus_follows_mouse = follows,
+            Update::FullscreenDesktop(enabled) => {
+                config.compositor.fullscreen_desktop = enabled;
+                self.shell.set_fullscreen_desktops(enabled);
+            }
             Update::PrimaryOutput(primary_output) => {
                 self.shell.set_primary_output(primary_output.clone());
                 config.compositor.primary_output = primary_output;
@@ -392,6 +399,10 @@ impl State {
             Update::Gaming(gaming) => config.compositor.gaming = gaming,
             Update::SwapCapsAndEsc(swap) => {
                 config.input.swap_caps_and_esc = swap;
+                self.apply_keyboard_layout();
+            }
+            Update::SwapCtrlAndSuper(swap) => {
+                config.input.swap_ctrl_and_super = swap;
                 self.apply_keyboard_layout();
             }
 
@@ -494,7 +505,8 @@ impl State {
         }
     }
 
-    /// `setsid` reparents the child to init, so the compositor never has to reap.
+    /// `setsid` puts the child in a new session, but the compositor stays its
+    /// parent, so each child is reaped when it exits.
     fn spawn(&self, argv: &[String]) {
         let Some((program, args)) = argv.split_first() else {
             return;
@@ -527,7 +539,10 @@ impl State {
         }
 
         match command.spawn() {
-            Ok(child) => tracing::debug!(program, pid = child.id(), "spawned"),
+            Ok(child) => {
+                tracing::debug!(program, pid = child.id(), "spawned");
+                reap_in_background(child);
+            }
             Err(err) => tracing::warn!(%err, program, "failed to spawn"),
         }
     }

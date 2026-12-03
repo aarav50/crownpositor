@@ -358,6 +358,23 @@ impl Monitor {
         self.workspaces.len() - 1
     }
 
+    /// Puts a fresh workspace in `mode` at `index`, shifting the ones after it.
+    /// The workspace on screen stays on screen.
+    pub(super) fn insert_workspace(&mut self, index: usize, mode: WorkspaceMode) -> WorkspaceId {
+        let index = index.min(self.workspaces.len());
+        let workspace = self.fresh_workspace_in(mode);
+        let id = workspace.id();
+        self.workspaces.insert(index, workspace);
+        if index <= self.active {
+            self.active += 1;
+            self.switch.snap_to(self.active);
+        }
+        if index <= self.previous {
+            self.previous += 1;
+        }
+        id
+    }
+
     /// Puts a fresh workspace first. Every index moves up one, and the
     /// viewport is the caller's to renumber.
     fn prepend_workspace(&mut self) {
@@ -747,6 +764,10 @@ impl Monitor {
             WorkspaceRef::Relative(delta) => {
                 Some((self.active as i64 + delta as i64).clamp(0, last as i64) as usize)
             }
+            WorkspaceRef::Cycle(delta) => {
+                let count = last as i64 + 1;
+                Some((self.active as i64 + delta as i64).rem_euclid(count) as usize)
+            }
             WorkspaceRef::Previous => Some(self.previous.min(last)),
         }
     }
@@ -941,6 +962,16 @@ mod tests {
         monitor.active = 0;
         assert_eq!(monitor.resolve(WorkspaceRef::Relative(-1)), Some(0));
         assert_eq!(monitor.resolve(WorkspaceRef::Relative(1)), Some(1));
+    }
+
+    #[test]
+    fn cycling_wraps_round_both_ends() {
+        let mut monitor = monitor(3);
+        monitor.active = 2;
+        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(1)), Some(0));
+        monitor.active = 0;
+        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(-1)), Some(2));
+        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(1)), Some(1));
     }
 
     #[test]

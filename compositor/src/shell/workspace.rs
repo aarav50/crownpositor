@@ -21,6 +21,8 @@ pub enum WorkspaceRef {
     Index(usize),
     /// Offset from the active workspace. Does not wrap.
     Relative(i32),
+    /// Offset from the active workspace that wraps round: past the last is the first.
+    Cycle(i32),
     Previous,
 }
 
@@ -79,6 +81,10 @@ pub struct Workspace {
 
     pub dirty: Dirty,
 
+    /// For a desktop made for one full-screen window: the workspace the window
+    /// came from, where it goes back when it leaves full screen.
+    fullscreen_home: Option<WorkspaceId>,
+
     scratch_in: Vec<TileInfo>,
     scratch_out: LayoutOutput,
 }
@@ -98,6 +104,7 @@ impl Workspace {
             output_area: Rectangle::default(),
             gaps,
             dirty: Dirty::default(),
+            fullscreen_home: None,
             scratch_in: Vec::new(),
             scratch_out: LayoutOutput::default(),
         }
@@ -117,6 +124,14 @@ impl Workspace {
 
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
+    }
+
+    pub fn fullscreen_home(&self) -> Option<WorkspaceId> {
+        self.fullscreen_home
+    }
+
+    pub fn set_fullscreen_home(&mut self, home: Option<WorkspaceId>) {
+        self.fullscreen_home = home;
     }
 
     pub fn len(&self) -> usize {

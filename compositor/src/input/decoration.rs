@@ -198,7 +198,8 @@ impl State {
                 }
             }
             Control::Maximize => {
-                self.shell.toggle_state_of(id, WindowState::Maximized);
+                let state = self.shell.green_button_state(id);
+                self.shell.toggle_state_of(id, state);
             }
             Control::Minimize => {
                 self.minimize_window(id);

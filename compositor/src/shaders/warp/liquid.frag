@@ -7,9 +7,9 @@
 
 precision highp float;
 
-// Mip level the frosted window is read from: a blur dozens of pixels wide for
-// the cost of one texture fetch.
-const float FROST_LOD = 6.0;
+// The frost reads small copies of the window, each half the size of the one
+// before (drawn by the GPU, in place of mipmaps): a blur dozens of pixels wide
+// for the cost of two texture fetches.
 // How far the glass is lifted towards white, all over and at its rim.
 const float SHEEN = 0.10;
 const float RIM_SHEEN = 0.22;
@@ -19,7 +19,11 @@ const float RIM_WIDTH = 6.0;
 // shape longer than that shows the icon centred in it instead.
 const float ICON_SQUEEZE = 1.1;
 
+// The sharper of the two copies around the frost's depth, and the one half its
+// size, with how far between them the frost lies.
 uniform sampler2D tex;
+uniform sampler2D softer;
+uniform float blend;
 uniform sampler2D icon;
 uniform float alpha;
 uniform vec4 corners_top;
@@ -48,7 +52,8 @@ void main() {
     }
 
     float reveal = shape.z;
-    vec4 window = textureLod(tex, content.xy + v_grid * content.zw, (1.0 - reveal) * FROST_LOD);
+    vec2 at = content.xy + v_grid * content.zw;
+    vec4 window = mix(texture(tex, at), texture(softer, at), blend);
     float rim = 1.0 - smoothstep(0.0, RIM_WIDTH, -d);
     vec3 frost = mix(window.rgb / max(window.a, 1e-3), vec3(1.0), SHEEN + RIM_SHEEN * rim);
     vec4 body = mix(vec4(frost, 1.0), window, reveal);

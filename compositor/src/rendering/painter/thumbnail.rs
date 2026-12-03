@@ -36,6 +36,10 @@ pub(in crate::rendering) enum Backing {
     /// window is usually in the grid too, and its glass drawn twice would be
     /// one identity in two places on one frame.
     Bare,
+    /// The overview's frosted backdrop, which is blur already: blurring it
+    /// again looks the same and costs a pyramid for each window, so the frame
+    /// gets its own tint and no glass. Keeps the grid's identities.
+    Frosted,
 }
 
 pub(in crate::rendering) struct Thumbnail<'a> {
@@ -91,7 +95,7 @@ where
         let frame = (inset > 0).then(|| Frame {
             tile,
             ids: match thumb.backing {
-                Backing::Glass => tile.decoration_ids(),
+                Backing::Glass | Backing::Frosted => tile.decoration_ids(),
                 Backing::Bare => tile.preview_decoration_ids(),
             },
             rect: shape,

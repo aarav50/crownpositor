@@ -20,6 +20,7 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             Offscreen, Texture as _,
+            element::Id,
             gles::{GlesError, GlesRenderer, GlesTexture},
         },
     },
@@ -36,7 +37,33 @@ pub struct BlurScene {
     pub(super) scene: GlesTexture,
     pub(super) levels: Vec<GlesTexture>,
     glass: RefCell<Glass>,
+    base: RefCell<BaseRecord>,
 }
+
+/// The pyramid passes that change the blur: their depth and tap spread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PassKey {
+    pub passes: u8,
+    pub offset_bits: u32,
+}
+
+/// Where the top level still holds the base glass's finished blur. The base
+/// glass is drawn first, so other glass passes over the pyramid after it and
+/// take their footprint out of this region.
+#[derive(Debug, Default)]
+struct BaseRecord(Option<BaseBlur>);
+
+#[derive(Debug)]
+struct BaseBlur {
+    id: Id,
+    key: PassKey,
+    /// Framebuffer pixels, disjoint.
+    valid: Vec<Rectangle<i32, Physical>>,
+}
+
+/// Past this many pieces the valid region is cut back to the latest one. It
+/// only ever shrinks, so the blur is never reused where it is stale.
+const MAX_VALID_PIECES: usize = 128;
 
 /// Where the frame holds glass rather than scene.
 #[derive(Debug, Default)]
@@ -73,6 +100,7 @@ impl BlurScene {
             scene,
             levels,
             glass: RefCell::default(),
+            base: RefCell::default(),
         })
     }
 
@@ -112,11 +140,102 @@ impl BlurScene {
         glass.refresh(damage, footprint, &standing)
     }
 
+    /// See [`BaseRecord::stale`].
+    pub(super) fn base_stale(
+        &self,
+        id: &Id,
+        key: PassKey,
+        dirty: &[Rectangle<i32, Physical>],
+        changed: &[Rectangle<i32, Physical>],
+    ) -> Vec<Rectangle<i32, Physical>> {
+        self.base.borrow().stale(id, key, dirty, changed)
+    }
+
+    /// See [`BaseRecord::record`].
+    pub(super) fn record_pass(
+        &self,
+        base_id: Option<&Id>,
+        key: PassKey,
+        dirty: &[Rectangle<i32, Physical>],
+        footprint: &[Rectangle<i32, Physical>],
+    ) {
+        self.base
+            .borrow_mut()
+            .record(base_id, key, dirty, footprint);
+    }
+
     /// Records that `rects` now hold glass. Called whether or not the backdrop
     /// redrew anything: where it did not, the frame is still showing the glass
     /// it drew last time.
     pub(super) fn cover(&self, rects: impl IntoIterator<Item = Rectangle<i32, Physical>>) {
         self.glass.borrow_mut().drawn.extend(rects);
+    }
+}
+
+impl BaseRecord {
+    /// What of `dirty` the base glass `id` must blur again before it draws:
+    /// all of it the first time or after `key` changed, otherwise the parts
+    /// it did not blur with `key` before and those within the blur's reach of
+    /// a change behind it (`changed`, already grown by that reach).
+    fn stale(
+        &self,
+        id: &Id,
+        key: PassKey,
+        dirty: &[Rectangle<i32, Physical>],
+        changed: &[Rectangle<i32, Physical>],
+    ) -> Vec<Rectangle<i32, Physical>> {
+        let Some(base) = self
+            .0
+            .as_ref()
+            .filter(|base| &base.id == id && base.key == key)
+        else {
+            tracing::debug!(target: "blur_reuse", ?id, ?key, previous = ?self.0.as_ref().map(|b| (&b.id, b.key)), "base miss");
+            return dirty.to_vec();
+        };
+        let mut stale = region::subtract(dirty.iter().copied(), base.valid.iter().copied());
+        stale.extend(region::intersect(dirty, changed.iter().copied()));
+        stale
+    }
+
+    /// Records a pyramid run. The base glass's run makes `blurred` valid; any
+    /// other glass's run overwrites the levels over its `footprint`.
+    fn record(
+        &mut self,
+        base_id: Option<&Id>,
+        key: PassKey,
+        blurred: &[Rectangle<i32, Physical>],
+        footprint: &[Rectangle<i32, Physical>],
+    ) {
+        let Some(id) = base_id else {
+            tracing::debug!(target: "blur_reuse", footprint_px = footprint.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(), "foreign pass");
+            if let Some(base) = self.0.as_mut() {
+                base.valid =
+                    region::subtract(base.valid.iter().copied(), footprint.iter().copied());
+            }
+            return;
+        };
+        match self
+            .0
+            .as_mut()
+            .filter(|base| &base.id == id && base.key == key)
+        {
+            Some(base) => {
+                let mut valid =
+                    region::subtract(base.valid.iter().copied(), blurred.iter().copied());
+                valid.extend_from_slice(blurred);
+                if valid.len() > MAX_VALID_PIECES {
+                    valid = blurred.to_vec();
+                }
+                base.valid = valid;
+            }
+            None => {
+                self.0 = Some(BaseBlur {
+                    id: id.clone(),
+                    key,
+                    valid: blurred.to_vec(),
+                });
+            }
+        }
     }
 }
 
@@ -157,6 +276,63 @@ pub(super) fn grow(rect: Rectangle<i32, Physical>, margin: i32) -> Rectangle<i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY: PassKey = PassKey {
+        passes: 4,
+        offset_bits: 0,
+    };
+
+    fn area(rects: &[Rectangle<i32, Physical>]) -> i32 {
+        points(rects).len() as i32
+    }
+
+    #[test]
+    fn the_base_blur_is_reused_only_where_it_was_computed() {
+        let id = Id::new();
+        let mut record = BaseRecord::default();
+        let first = [rect(0, 0, 10, 10)];
+        assert_eq!(record.stale(&id, KEY, &first, &[]), first);
+
+        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
+        assert!(
+            record
+                .stale(&id, KEY, &[rect(10, 10, 20, 20)], &[])
+                .is_empty()
+        );
+        let partly = record.stale(&id, KEY, &[rect(90, 90, 20, 20)], &[]);
+        assert_eq!(area(&partly), 20 * 20 - 10 * 10);
+    }
+
+    #[test]
+    fn a_change_beneath_or_new_settings_force_a_new_blur() {
+        let id = Id::new();
+        let mut record = BaseRecord::default();
+        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
+        let dirty = [rect(10, 10, 20, 20)];
+        assert_eq!(
+            area(&record.stale(&id, KEY, &dirty, &[rect(25, 25, 50, 50)])),
+            25
+        );
+        let deeper = PassKey { passes: 5, ..KEY };
+        assert_eq!(record.stale(&id, deeper, &dirty, &[]), dirty);
+        assert_eq!(record.stale(&Id::new(), KEY, &dirty, &[]), dirty);
+    }
+
+    #[test]
+    fn other_glass_takes_its_footprint_out_of_the_base_blur() {
+        let id = Id::new();
+        let mut record = BaseRecord::default();
+        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
+        record.record(None, KEY, &[], &[rect(40, 40, 20, 20)]);
+        let stale = record.stale(&id, KEY, &[rect(0, 0, 100, 100)], &[]);
+        assert_eq!(area(&stale), 20 * 20);
+        record.record(Some(&id), KEY, &stale, &[]);
+        assert!(
+            record
+                .stale(&id, KEY, &[rect(0, 0, 100, 100)], &[])
+                .is_empty()
+        );
+    }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         Rectangle::new((x, y).into(), (w, h).into())

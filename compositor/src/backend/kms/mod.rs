@@ -15,6 +15,7 @@ pub mod crtc_pool;
 pub mod deep_color;
 pub mod device;
 pub mod feedback;
+pub mod frame_timing;
 pub mod head;
 pub mod head_names;
 pub mod lighting;
@@ -22,6 +23,7 @@ pub mod present_watch;
 pub mod props;
 pub mod reconfigure;
 pub mod renderer;
+pub mod split_gpu;
 pub mod surface;
 pub mod tearing;
 pub mod vrr;
@@ -197,9 +199,11 @@ pub fn init(state: &mut State) -> anyhow::Result<()> {
         .ok_or_else(|| KmsError::NoGpu {
             seat: seat_name.clone(),
         })?;
-    let primary_node = DrmNode::from_path(&primary_path)
+    let boot_gpu = DrmNode::from_path(&primary_path)
         .with_context(|| format!("not a DRM node: {}", primary_path.display()))?;
-    let primary_render_node = render_node_for(primary_node);
+    let all_gpus = udev::all_gpus(&seat_name).unwrap_or_default();
+    let (primary_node, primary_render_node) =
+        split_gpu::select_display_and_render(boot_gpu, &all_gpus);
     tracing::info!(node = %primary_node, render = %primary_render_node, ?api, "primary GPU selected");
 
     state.backend = BackendState::Kms(Box::new(KmsState {
@@ -406,8 +410,12 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Kms
 
     // Only the primary GPU gets its renderer now: it composites every
     // output. Another GPU gets one when a head on it lights up.
-    let render_node = render_node_for(node);
     let is_primary = node == kms.primary_node;
+    let render_node = if is_primary {
+        kms.primary_render_node
+    } else {
+        render_node_for(node)
+    };
     let (gbm, renderer_state) = if is_primary {
         let gbm = renderer::create_renderer(&mut kms.gpu_manager, fd, node, render_node)?;
         compile_effect_shaders(kms, render_node, &driver);

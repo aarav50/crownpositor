@@ -17,6 +17,7 @@ pub mod pixels;
 pub mod privilege;
 pub mod process_env;
 pub mod raster;
+pub mod reap;
 pub mod region;
 pub mod runtime;
 pub mod scale;

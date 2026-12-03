@@ -21,7 +21,7 @@ use crate::{
             cache::BlurSession,
             content::ContentDamage,
             lifted::{GlassHandoff, LiftedGlass},
-            scene::{BlurScene, grow},
+            scene::{BlurScene, PassKey, grow},
             stack::GlassStack,
         },
         decorate::Backdrop,
@@ -300,17 +300,39 @@ impl BlurBackdrop {
                     .intersection(frame)
             })
             .collect();
-        // Each damaged rectangle and the reach of the taps around it, kept
+        if dirty.is_empty() {
+            return None;
+        }
+        let offset = self.config.offset.max(0.0);
+        let key = PassKey {
+            passes: self.config.passes,
+            offset_bits: offset.to_bits(),
+        };
+        // The base glass blurs again only what is stale: the parts other glass
+        // passed over since, and what changed behind it. Everything else of
+        // the top level still holds its blur of the same scene.
+        let base = self.content.is_base(&self.id).then_some(&self.id);
+        let stale = match (base, self.content.changed_beneath()) {
+            (Some(id), Some(changed)) => {
+                let changed: Vec<_> = changed
+                    .iter()
+                    .filter_map(|rect| space.rect(grow(*rect, radius)).intersection(frame))
+                    .collect();
+                self.scene.base_stale(id, key, &dirty, &changed)
+            }
+            _ => dirty.clone(),
+        };
+        // Each stale rectangle and the reach of the taps around it, kept
         // apart where they are apart: a bounding box would fill in the hole a
         // piece of glass above leaves in this one, and blur it twice.
         let footprint = region::coalesce(
-            dirty
+            stale
                 .iter()
                 .filter_map(|rect| grow(*rect, radius).intersection(frame)),
         );
         let refresh = self
             .scene
-            .refresh(&dirty, &footprint, |rect| space.rect(rect));
+            .refresh(&stale, &footprint, |rect| space.rect(rect));
         // From here on these rectangles are glass, whether or not the frame
         // repaints any of them, so nothing drawn after may blur these pixels
         // back out of the framebuffer. Not the ones given up to the glass in
@@ -321,59 +343,74 @@ impl BlurBackdrop {
                 .filter_map(|rect| space.rect(rect).intersection(frame)),
         );
 
-        if footprint.is_empty() {
-            return None;
-        }
-        let offset = self.config.offset.max(0.0);
-
-        unsafe {
-            gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, previous as ffi::types::GLuint);
-            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, self.shaders.framebuffer);
-            gl.FramebufferTexture2D(
-                ffi::DRAW_FRAMEBUFFER,
-                ffi::COLOR_ATTACHMENT0,
-                ffi::TEXTURE_2D,
-                self.scene.scene.tex_id(),
-                0,
+        let blur = !footprint.is_empty();
+        tracing::debug!(
+            target: "blur_reuse",
+            base = base.is_some(),
+            dirty_px = dirty.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
+            stale_px = stale.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
+            "backdrop"
+        );
+        if blur {
+            crate::backend::kms::frame_timing::count_blur(
+                footprint
+                    .iter()
+                    .map(|rect| i64::from(rect.size.w) * i64::from(rect.size.h))
+                    .sum(),
             );
-            gl.Disable(ffi::SCISSOR_TEST);
-            for rect in &refresh {
-                let (x, y, w, h) = (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
-                gl.BlitFramebuffer(
-                    x,
-                    y,
-                    x + w,
-                    y + h,
-                    x,
-                    y,
-                    x + w,
-                    y + h,
-                    ffi::COLOR_BUFFER_BIT,
-                    ffi::NEAREST,
+            self.scene.record_pass(base, key, &stale, &footprint);
+        }
+
+        if blur {
+            unsafe {
+                gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, previous as ffi::types::GLuint);
+                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, self.shaders.framebuffer);
+                gl.FramebufferTexture2D(
+                    ffi::DRAW_FRAMEBUFFER,
+                    ffi::COLOR_ATTACHMENT0,
+                    ffi::TEXTURE_2D,
+                    self.scene.scene.tex_id(),
+                    0,
                 );
-            }
+                gl.Disable(ffi::SCISSOR_TEST);
+                for rect in &refresh {
+                    let (x, y, w, h) = (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
+                    gl.BlitFramebuffer(
+                        x,
+                        y,
+                        x + w,
+                        y + h,
+                        x,
+                        y,
+                        x + w,
+                        y + h,
+                        ffi::COLOR_BUFFER_BIT,
+                        ffi::NEAREST,
+                    );
+                }
 
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.shaders.framebuffer);
-            gl.Enable(ffi::SCISSOR_TEST);
-            gl.Disable(ffi::BLEND);
+                gl.BindFramebuffer(ffi::FRAMEBUFFER, self.shaders.framebuffer);
+                gl.Enable(ffi::SCISSOR_TEST);
+                gl.Disable(ffi::BLEND);
 
-            let (down, up) = (&self.shaders.down, &self.shaders.up);
-            let mut source = &self.scene.scene;
-            for (index, level) in levels.iter().enumerate() {
-                pass(gl, down, source, level, &footprint, index, offset);
-                source = level;
-            }
-            for index in (0..levels.len().saturating_sub(1)).rev() {
-                let source = &levels[index + 1];
-                let level = &levels[index];
-                pass(gl, up, source, level, &footprint, index, offset);
-            }
+                let (down, up) = (&self.shaders.down, &self.shaders.up);
+                let mut source = &self.scene.scene;
+                for (index, level) in levels.iter().enumerate() {
+                    pass(gl, down, source, level, &footprint, index, offset);
+                    source = level;
+                }
+                for index in (0..levels.len().saturating_sub(1)).rev() {
+                    let source = &levels[index + 1];
+                    let level = &levels[index];
+                    pass(gl, up, source, level, &footprint, index, offset);
+                }
 
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as ffi::types::GLuint);
-            gl.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-            gl.Scissor(viewport[0], viewport[1], viewport[2], viewport[3]);
-            gl.Enable(ffi::BLEND);
-            gl.BindTexture(ffi::TEXTURE_2D, 0);
+                gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as ffi::types::GLuint);
+                gl.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+                gl.Scissor(viewport[0], viewport[1], viewport[2], viewport[3]);
+                gl.Enable(ffi::BLEND);
+                gl.BindTexture(ffi::TEXTURE_2D, 0);
+            }
         }
 
         // This draw is the pyramid's last upsample, so it reads the tap
@@ -515,7 +552,10 @@ impl Element for BlurBackdrop {
         if commit != Some(self.commit) {
             return whole();
         }
-        match self.content.changed_near(self.geometry, self.reach()) {
+        match self
+            .content
+            .changed_near(&self.id, self.geometry, self.reach())
+        {
             Some(bands) => DamageSet::from_slice(&bands),
             None => whole(),
         }

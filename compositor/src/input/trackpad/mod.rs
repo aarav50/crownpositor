@@ -45,8 +45,8 @@ use crate::{
     state::State,
 };
 
-/// The finger count that drives the workspace viewport directly.
-const SWITCH_FINGERS: Fingers = Fingers::Three;
+/// The finger counts that drive the workspace viewport directly.
+const SWITCH_FINGERS: [Fingers; 2] = [Fingers::Three, Fingers::Four];
 
 /// Unaccelerated units of finger travel that slide the viewport one workspace:
 /// roughly five centimetres, at libinput's 1000 dpi normalization. Fixed, so a
@@ -97,7 +97,7 @@ impl State {
             return;
         };
 
-        if update.fingers != SWITCH_FINGERS {
+        if !SWITCH_FINGERS.contains(&update.fingers) {
             return;
         }
 

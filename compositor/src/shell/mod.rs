@@ -9,6 +9,7 @@ pub mod dust;
 mod floating_drag;
 pub mod focus;
 pub mod focus_history;
+mod fullscreen_desktop;
 pub mod gaming;
 pub mod grab;
 pub mod home_rect;
@@ -314,6 +315,9 @@ pub struct Shell {
     pub activated: Option<Window>,
 
     default_mode: WorkspaceMode,
+    /// `compositor.fullscreen_desktop`: a window going full screen on a floating
+    /// workspace gets a desktop of its own.
+    fullscreen_desktops: bool,
     gaps: Gaps,
     /// The feel every monitor's viewport is given, kept here so a monitor
     /// plugged in later gets the same one. `None` disables motion.
@@ -371,6 +375,7 @@ impl Shell {
             popups: PopupManager::default(),
             activated: None,
             default_mode: config.compositor.layout,
+            fullscreen_desktops: config.compositor.fullscreen_desktop,
             gaps: Gaps {
                 inner: config.appearance.gaps_inner.into(),
                 outer: config.appearance.gaps_outer.into(),
@@ -1290,12 +1295,15 @@ impl Shell {
         let Some(tile) = self.tile_mut(id) else {
             return false;
         };
-        if tile.state() == state {
+        let before = tile.state();
+        if before == state {
             tile.restore();
         } else {
             tile.set_state(state);
         }
+        let after = tile.state();
         self.mark_dirty(id);
+        self.follow_fullscreen(id, before, after);
         true
     }
 
@@ -1316,11 +1324,13 @@ impl Shell {
         let Some(tile) = self.tile_mut(id) else {
             return false;
         };
-        if tile.state() == state {
+        let before = tile.state();
+        if before == state {
             return false;
         }
         tile.set_state(state);
         self.mark_dirty(id);
+        self.follow_fullscreen(id, before, state);
         true
     }
 
@@ -1330,11 +1340,14 @@ impl Shell {
         let Some(tile) = self.tile_mut(id) else {
             return false;
         };
-        if matches!(tile.state(), WindowState::Tiled | WindowState::Floating) {
+        let before = tile.state();
+        if matches!(before, WindowState::Tiled | WindowState::Floating) {
             return false;
         }
         tile.restore();
+        let after = tile.state();
         self.mark_dirty(id);
+        self.follow_fullscreen(id, before, after);
         true
     }
 
@@ -1566,6 +1579,7 @@ impl Shell {
     /// it on every iteration — including every pointer motion — is fine.
     pub fn refresh(&mut self) {
         self.reap_dead();
+        self.close_empty_fullscreen_desktops();
         self.resolve_transactions();
         self.normalize_all();
 

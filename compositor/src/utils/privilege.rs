@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -64,8 +64,17 @@ pub fn is_trusted_agent(client: &Client, trusted: &TrustedExecutables) -> bool {
     };
     trusted
         .read()
-        .map(|set| set.contains(&executable))
+        .map(|set| is_trusted_path(&set, &executable))
         .unwrap_or(false)
+}
+
+/// An entry that ends with `/` trusts every executable below that folder, for
+/// example `/Applications/`. Other entries trust one executable.
+fn is_trusted_path(trusted: &HashSet<PathBuf>, executable: &Path) -> bool {
+    trusted.contains(executable)
+        || trusted.iter().any(|entry| {
+            entry.as_os_str().to_string_lossy().ends_with('/') && executable.starts_with(entry)
+        })
 }
 
 /// Whether the client is crownlink, the remote desktop's media engine, by the name of its
@@ -93,4 +102,22 @@ pub type TrustedExecutables = Arc<RwLock<HashSet<PathBuf>>>;
 
 pub fn trusted_executables(paths: &[String]) -> HashSet<PathBuf> {
     paths.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_entry_trusts_executables_below_it_only() {
+        let trusted =
+            trusted_executables(&["/Applications/".to_owned(), "/usr/bin/agent".to_owned()]);
+        assert!(is_trusted_path(
+            &trusted,
+            Path::new("/Applications/Files.app/crownos-files")
+        ));
+        assert!(is_trusted_path(&trusted, Path::new("/usr/bin/agent")));
+        assert!(!is_trusted_path(&trusted, Path::new("/usr/bin/other")));
+        assert!(!is_trusted_path(&trusted, Path::new("/ApplicationsEvil/x")));
+    }
 }

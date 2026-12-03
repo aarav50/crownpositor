@@ -115,6 +115,7 @@ impl WarpElement {
             .collect();
         let draw = WarpDraw {
             texture: &self.canvas.texture,
+            levels: &self.canvas.levels,
             projection: *frame.projection(),
             window: [
                 self.canvas.rect.loc.x as f32,

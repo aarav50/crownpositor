@@ -85,6 +85,8 @@ pub struct DustProgram {
 pub struct LiquidProgram {
     common: Common,
     icon: Location,
+    softer: Location,
+    blend: Location,
     corners_top: Location,
     corners_bottom: Location,
     content: Location,
@@ -95,6 +97,54 @@ pub struct LiquidProgram {
 pub struct ResizeBlurProgram {
     common: Common,
     blur: Location,
+    softer: Location,
+    blend: Location,
+}
+
+/// How many halvings the frost and the resize blur reach at their strongest.
+const MAX_BLUR_LEVEL: f32 = 6.0;
+/// The texture unit of the softer of the two levels a blur blends.
+const SOFTER_UNIT: u32 = 2;
+
+/// The two copies around halving depth `depth` (0 is the canvas itself) and how far between them
+/// it lies.
+fn levels_around<'a>(draw: &WarpDraw<'a>, depth: f32) -> (&'a GlesTexture, &'a GlesTexture, f32) {
+    let deepest = draw.levels.len() as f32;
+    let depth = depth.clamp(0.0, MAX_BLUR_LEVEL.min(deepest));
+    let lower = depth.floor() as usize;
+    let level = |index: usize| -> &'a GlesTexture {
+        match index {
+            0 => draw.texture,
+            _ => draw.levels.get(index - 1).unwrap_or(draw.texture),
+        }
+    };
+    let upper = (lower + 1).min(draw.levels.len());
+    (level(lower), level(upper), depth - lower as f32)
+}
+
+/// Binds `texture` to the softer unit, filtered the way the copies are drawn.
+unsafe fn bind_softer(gl: &ffi::Gles2, texture: &GlesTexture) {
+    unsafe {
+        gl.ActiveTexture(ffi::TEXTURE0 + SOFTER_UNIT);
+        gl.BindTexture(ffi::TEXTURE_2D, texture.tex_id());
+        for (parameter, value) in [
+            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
+            (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
+            (ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE),
+            (ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE),
+        ] {
+            gl.TexParameteri(ffi::TEXTURE_2D, parameter, value as ffi::types::GLint);
+        }
+        gl.ActiveTexture(ffi::TEXTURE0);
+    }
+}
+
+unsafe fn unbind_softer(gl: &ffi::Gles2) {
+    unsafe {
+        gl.ActiveTexture(ffi::TEXTURE0 + SOFTER_UNIT);
+        gl.BindTexture(ffi::TEXTURE_2D, 0);
+        gl.ActiveTexture(ffi::TEXTURE0);
+    }
 }
 
 /// Everything a liquid frame needs, in output-local physical pixels.
@@ -137,8 +187,11 @@ impl DustUniforms {
 }
 
 /// One warped draw of a canvas.
+#[derive(Clone, Copy)]
 pub struct WarpDraw<'a> {
     pub texture: &'a GlesTexture,
+    /// The texture halved again and again, smallest last.
+    pub levels: &'a [GlesTexture],
     pub projection: [f32; 9],
     /// The canvas in output-local physical pixels: x, y, width, height.
     pub window: [f32; 4],
@@ -192,6 +245,8 @@ impl WarpShaders {
                 liquid: LiquidProgram {
                     common: liquid,
                     icon: location(gl, liquid.program, c"icon"),
+                    softer: location(gl, liquid.program, c"softer"),
+                    blend: location(gl, liquid.program, c"blend"),
                     corners_top: location(gl, liquid.program, c"corners_top"),
                     corners_bottom: location(gl, liquid.program, c"corners_bottom"),
                     content: location(gl, liquid.program, c"content"),
@@ -200,6 +255,8 @@ impl WarpShaders {
                 resize_blur: ResizeBlurProgram {
                     common: resize_blur,
                     blur: location(gl, resize_blur.program, c"blur"),
+                    softer: location(gl, resize_blur.program, c"softer"),
+                    blend: location(gl, resize_blur.program, c"blend"),
                 },
             })
         })??;
@@ -283,7 +340,16 @@ impl LiquidProgram {
             icon.map_or(0.0, |_| uniforms.icon_alpha),
         ];
         unsafe {
-            run(gl, &self.common, draw, LIQUID_VERTICES, || {
+            let (sharper, softer, blend) =
+                levels_around(draw, (1.0 - uniforms.reveal) * MAX_BLUR_LEVEL);
+            let draw = WarpDraw {
+                texture: sharper,
+                ..*draw
+            };
+            bind_softer(gl, softer);
+            run(gl, &self.common, &draw, LIQUID_VERTICES, || {
+                gl.Uniform1i(self.softer, SOFTER_UNIT as ffi::types::GLint);
+                gl.Uniform1f(self.blend, blend);
                 // Without an icon the sampler still needs a texture; the
                 // canvas serves, its own filtering left alone.
                 gl.ActiveTexture(ffi::TEXTURE1);
@@ -308,6 +374,7 @@ impl LiquidProgram {
             gl.ActiveTexture(ffi::TEXTURE1);
             gl.BindTexture(ffi::TEXTURE_2D, 0);
             gl.ActiveTexture(ffi::TEXTURE0);
+            unbind_softer(gl);
         }
     }
 }
@@ -320,10 +387,19 @@ impl ResizeBlurProgram {
     ///
     /// `gl` must belong to the current frame's context.
     pub unsafe fn draw(&self, gl: &ffi::Gles2, draw: &WarpDraw<'_>, strength: f32, radius: f32) {
+        let (sharper, softer, blend) = levels_around(draw, strength * MAX_BLUR_LEVEL);
+        let draw = WarpDraw {
+            texture: sharper,
+            ..*draw
+        };
         unsafe {
-            run(gl, &self.common, draw, QUAD_VERTICES, || {
+            bind_softer(gl, softer);
+            run(gl, &self.common, &draw, QUAD_VERTICES, || {
                 gl.Uniform2f(self.blur, strength, radius);
+                gl.Uniform1i(self.softer, SOFTER_UNIT as ffi::types::GLint);
+                gl.Uniform1f(self.blend, blend);
             });
+            unbind_softer(gl);
         }
     }
 }
@@ -346,8 +422,9 @@ unsafe fn run(
         gl.UseProgram(common.program);
         gl.ActiveTexture(ffi::TEXTURE0);
         gl.BindTexture(ffi::TEXTURE_2D, draw.texture.tex_id());
+        // The canvas has no mipmaps (see `warp::canvas::fill`).
         for (parameter, value) in [
-            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR_MIPMAP_LINEAR),
+            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
             (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
             (ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE),
             (ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE),

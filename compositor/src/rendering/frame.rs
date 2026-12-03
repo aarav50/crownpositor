@@ -210,7 +210,7 @@ impl<'a> Frame<'a> {
                     },
                 )
             }),
-            Backing::Bare => None,
+            Backing::Bare | Backing::Frosted => None,
         };
 
         let (geometry, palette) = match glass {

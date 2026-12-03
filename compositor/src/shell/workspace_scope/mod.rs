@@ -68,7 +68,7 @@ impl Shell {
         self.linked(output) == [output]
     }
 
-    fn each_linked_monitor<T>(
+    pub(super) fn each_linked_monitor<T>(
         &mut self,
         from: OutputId,
         mut act: impl FnMut(&mut Monitor) -> T,

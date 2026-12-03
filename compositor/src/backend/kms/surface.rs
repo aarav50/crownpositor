@@ -23,6 +23,7 @@
 //! frame callbacks flowing without submitting identical buffers. Idle outputs
 //! park in `Idle` and cost nothing.
 
+use super::frame_timing::{self, Phase};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -592,6 +593,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
         return released;
     }
     surface.present_watch.rendering(&surface.output);
+    frame_timing::begin();
 
     // Animate to the instant this frame will *reach the screen*, not to
     // "now": springs get sampled at display time, which is what keeps motion
@@ -687,6 +689,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
         || OutputDamageTracker::from_output(&surface.output),
         &elements,
     );
+    frame_timing::mark(Phase::Build, elements.len());
 
     let mut submitted = false;
     // A fullscreen client's buffer may be in a format the swapchain is not;
@@ -695,10 +698,11 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
         true => FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
         false => FrameFlags::DEFAULT,
     };
-    match surface
+    let rendered = surface
         .compositor
-        .render_frame(&mut renderer, &elements, CLEAR_COLOR, flags)
-    {
+        .render_frame(&mut renderer, &elements, CLEAR_COLOR, flags);
+    frame_timing::mark(Phase::Draw, elements.len());
+    match rendered {
         Ok(result) => {
             present::track_primary_scanout(shell, &surface.output, &input.cursor, &result.states);
             if shell.is_locked() {
@@ -722,6 +726,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
                     tracing::warn!(?err, "failed to wait for frame completion");
                 }
             }
+            frame_timing::mark(Phase::GpuWait, elements.len());
 
             if !result.is_empty {
                 let feedback =
@@ -784,6 +789,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
         }
     }
 
+    frame_timing::end(animating, surface.frame_clock.refresh_interval());
     let now = common.start_time.elapsed();
     present::send_frame_callbacks(shell, &surface.output, &input.cursor, now);
     present::signal_fifo_barriers(shell, &surface.output, &input.cursor, &mut released);

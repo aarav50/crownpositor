@@ -39,8 +39,11 @@ impl FromStr for WorkspaceRef {
     type Err = ParseActionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "prev" || s == "previous" {
-            return Ok(Self::Previous);
+        match s {
+            "prev" | "previous" => return Ok(Self::Previous),
+            "next" => return Ok(Self::Cycle(1)),
+            "back" => return Ok(Self::Cycle(-1)),
+            _ => {}
         }
         // A leading sign means relative, a bare number absolute.
         if let Some(rest) = s.strip_prefix(['+', '-']) {
@@ -382,6 +385,14 @@ mod tests {
         assert_eq!(
             parse("workspace prev"),
             Action::Workspace(WorkspaceRef::Previous)
+        );
+        assert_eq!(
+            parse("workspace next"),
+            Action::Workspace(WorkspaceRef::Cycle(1))
+        );
+        assert_eq!(
+            parse("workspace back"),
+            Action::Workspace(WorkspaceRef::Cycle(-1))
         );
     }
 

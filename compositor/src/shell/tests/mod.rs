@@ -7,6 +7,7 @@
 
 mod chosen_placement;
 mod cross_monitor;
+mod fullscreen_desktop;
 mod keyboard_handover;
 mod output_info;
 mod overview_scope;
