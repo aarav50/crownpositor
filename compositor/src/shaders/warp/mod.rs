@@ -101,8 +101,11 @@ pub struct ResizeBlurProgram {
     blend: Location,
 }
 
-/// How many halvings the frost and the resize blur reach at their strongest.
+/// How many halvings the resize blur reaches at its strongest.
 const MAX_BLUR_LEVEL: f32 = 6.0;
+/// How many halvings the liquid frost reaches: one fewer than the resize blur, because a large
+/// window magnified from its smallest copy shows blocks even through the frost's taps.
+const MAX_FROST_LEVEL: f32 = 5.0;
 /// The texture unit of the softer of the two levels a blur blends.
 const SOFTER_UNIT: u32 = 2;
 
@@ -341,7 +344,7 @@ impl LiquidProgram {
         ];
         unsafe {
             let (sharper, softer, blend) =
-                levels_around(draw, (1.0 - uniforms.reveal) * MAX_BLUR_LEVEL);
+                levels_around(draw, (1.0 - uniforms.reveal) * MAX_FROST_LEVEL);
             let draw = WarpDraw {
                 texture: sharper,
                 ..*draw

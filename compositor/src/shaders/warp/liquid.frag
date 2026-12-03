@@ -8,8 +8,12 @@
 precision highp float;
 
 // The frost reads small copies of the window, each half the size of the one
-// before (drawn by the GPU, in place of mipmaps): a blur dozens of pixels wide
-// for the cost of two texture fetches.
+// before (drawn by the GPU, in place of mipmaps), and blends the two around its
+// depth. A small golden-angle spiral of taps, a texel and a half of each copy
+// wide, smooths the blocks that magnifying a small copy alone would show.
+const int FROST_TAPS = 8;
+const float FROST_SPREAD = 1.5;
+const float GOLDEN_ANGLE = 2.39996323;
 // How far the glass is lifted towards white, all over and at its rim.
 const float SHEEN = 0.10;
 const float RIM_SHEEN = 0.22;
@@ -53,7 +57,19 @@ void main() {
 
     float reveal = shape.z;
     vec2 at = content.xy + v_grid * content.zw;
-    vec4 window = mix(texture(tex, at), texture(softer, at), blend);
+    // A window wholly revealed reads one place: itself, sharp.
+    float spread = FROST_SPREAD * (1.0 - reveal);
+    vec2 sharper_reach = spread / vec2(textureSize(tex, 0));
+    vec2 softer_reach = spread / vec2(textureSize(softer, 0));
+    vec4 sharp = vec4(0.0);
+    vec4 soft = vec4(0.0);
+    for (int i = 0; i < FROST_TAPS; i++) {
+        float t = (float(i) + 0.5) / float(FROST_TAPS);
+        vec2 direction = vec2(cos(float(i) * GOLDEN_ANGLE), sin(float(i) * GOLDEN_ANGLE)) * sqrt(t);
+        sharp += texture(tex, at + direction * sharper_reach);
+        soft += texture(softer, at + direction * softer_reach);
+    }
+    vec4 window = mix(sharp, soft, blend) / float(FROST_TAPS);
     float rim = 1.0 - smoothstep(0.0, RIM_WIDTH, -d);
     vec3 frost = mix(window.rgb / max(window.a, 1e-3), vec3(1.0), SHEEN + RIM_SHEEN * rim);
     vec4 body = mix(vec4(frost, 1.0), window, reveal);
